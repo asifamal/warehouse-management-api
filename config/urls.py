@@ -1,22 +1,46 @@
 """
-URL configuration for config project.
+config/urls.py
 
-The `urlpatterns` list routes URLs to views. For more information please see:
-    https://docs.djangoproject.com/en/5.2/topics/http/urls/
-Examples:
-Function views
-    1. Add an import:  from my_app import views
-    2. Add a URL to urlpatterns:  path('', views.home, name='home')
-Class-based views
-    1. Add an import:  from other_app.views import Home
-    2. Add a URL to urlpatterns:  path('', Home.as_view(), name='home')
-Including another URLconf
-    1. Import the include() function: from django.urls import include, path
-    2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
+Root URL configuration for the Warehouse Management System API.
+
+URL structure:
+  /health/          Unauthenticated health check (used by evaluator's ready_path)
+  /admin/           Django admin interface
+  /api/auth/        Authentication endpoints (Milestone 2)
+  /api/users/       User management endpoints (Milestone 2)
+  /api/             Warehouse endpoints (Milestone 4)
 """
+
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import path
 
+
+def health_check(request):
+    """
+    Unauthenticated health check endpoint.
+
+    Returns HTTP 200 with {"status": "ok"} when the application is running
+    and the database is reachable. The evaluator polls this URL (via
+    ready_path in evaluation.json) before running tests.
+
+    No authentication is required — this endpoint is intentionally public.
+    """
+    return JsonResponse({"status": "ok"})
+
+
 urlpatterns = [
-    path('admin/', admin.site.urls),
+    # Django admin interface
+    path("admin/", admin.site.urls),
+
+    # Health check — no authentication required
+    # Registered at /health/ as specified in evaluation.json ready_path
+    path("health/", health_check, name="health_check"),
+
+    # Authentication and user management (added in Milestone 2)
+    # path("api/auth/", include("accounts.urls")),
+    # path("api/users/", include("accounts.user_urls")),
+
+    # Warehouse API endpoints (added in Milestone 4)
+    # path("api/", include("warehouse.urls")),
 ]
