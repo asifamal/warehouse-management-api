@@ -6,14 +6,16 @@ Root URL configuration for the Warehouse Management System API.
 URL structure:
   /health/          Unauthenticated health check (used by evaluator's ready_path)
   /admin/           Django admin interface
-  /api/auth/        Authentication endpoints (Milestone 2)
-  /api/users/       User management endpoints (Milestone 2)
-  /api/             Warehouse endpoints (Milestone 4)
+  /api/auth/        Authentication endpoints (login, refresh, logout, me)
+  /api/users/       User management endpoints (list, create, update, deactivate)
+  /api/             Warehouse endpoints (Milestone 4 — not yet implemented)
 """
 
 from django.contrib import admin
 from django.http import JsonResponse
-from django.urls import path
+from django.urls import include, path
+
+from accounts.urls import auth_patterns, user_patterns
 
 
 def health_check(request):
@@ -37,9 +39,11 @@ urlpatterns = [
     # Registered at /health/ as specified in evaluation.json ready_path
     path("health/", health_check, name="health_check"),
 
-    # Authentication and user management (added in Milestone 2)
-    # path("api/auth/", include("accounts.urls")),
-    # path("api/users/", include("accounts.user_urls")),
+    # Authentication endpoints (Milestone 2)
+    path("api/auth/", include(auth_patterns)),
+
+    # User management endpoints (Milestone 2)
+    path("api/users/", include(user_patterns)),
 
     # Warehouse API endpoints (added in Milestone 4)
     # path("api/", include("warehouse.urls")),
