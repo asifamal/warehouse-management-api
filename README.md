@@ -1,108 +1,170 @@
 # Warehouse Management API
 
-Django REST Framework backend for the warehouse management assessment.
+Django REST Framework backend for the Warehouse Management System assessment.
 
 ## Requirements
 
-- Python 3.11 or 3.12
-- pip and virtual environments
-- SQLite for local evaluation
-
-PostgreSQL configuration is present for hosted deployments, but a hosted
-PostgreSQL instance was not available for verification.
+- Python 3.11 is the locally verified runtime.
+- Python 3.10 or later is required by the Django 5.2 dependency.
+- pip and Python `venv`.
+- SQLite for local evaluation.
+- PostgreSQL is configurable through `DATABASE_URL`; an actual PostgreSQL
+  service has not been used to verify this project.
 
 ## Setup
 
+From the project directory:
+
 ```powershell
-cd warehouse-api
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python manage.py migrate --noinput
 ```
 
-Copy `.env.example` to `.env` for local development. Do not commit real secrets
-or hosted passwords.
+On macOS/Linux, activate with:
 
-Environment variables include `SECRET_KEY`, `DEBUG`,
-`DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `SQLITE_PATH`,
-`DATABASE_URL`, and the six `EVAL_*` username/password variables documented in
-`.env.example`.
+```sh
+source venv/bin/activate
+```
 
-`SQLITE_PATH` takes priority over `DATABASE_URL`.
+The evaluator can run `python manage.py migrate --noinput` and then start the
+API with:
 
-## Seed data
+```sh
+python manage.py runserver 127.0.0.1:<port> --noreload
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` for local work. Shell variables override values
+from `.env`. Never commit real passwords or keys.
+
+| Variable | Purpose |
+|---|---|
+| `SECRET_KEY` | Django/JWT signing secret; set a unique value outside local development |
+| `DEBUG` | Debug mode; default is `True` |
+| `DJANGO_ALLOWED_HOSTS` | Comma-separated host names |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins permitted to call the API |
+| `SQLITE_PATH` | SQLite file path; takes priority over `DATABASE_URL` |
+| `DATABASE_URL` | Optional PostgreSQL connection URL, used when `SQLITE_PATH` is unset |
+| `EVAL_ADMIN_USERNAME`, `EVAL_ADMIN_PASSWORD` | Admin demo user credentials for seed setup |
+| `EVAL_AUDITOR_USERNAME`, `EVAL_AUDITOR_PASSWORD` | Auditor demo user credentials |
+| `EVAL_TECHNICIAN_USERNAME`, `EVAL_TECHNICIAN_PASSWORD` | Technician demo user credentials |
+
+### SQLite
+
+If `SQLITE_PATH` is set, the API uses that exact SQLite file. Otherwise it uses
+`db.sqlite3` in the API project root unless a `DATABASE_URL` is supplied.
+SQLite is the database used by local automated tests.
+
+### PostgreSQL
+
+When `SQLITE_PATH` is not set and `DATABASE_URL` is set, `dj-database-url`
+configures the connection and Django uses the installed PostgreSQL adapter.
+The application constraints are written using Django database constraints,
+but running migrations and concurrency behavior on PostgreSQL have not been
+verified here. Treat PostgreSQL support as configured, not certified.
+
+## Demo data
+
+Set all six `EVAL_*` variables and run:
 
 ```powershell
 python manage.py seed_demo
 ```
 
-This idempotent command creates or preserves:
+The assessment evaluator supplies these values. The command creates the grid,
+sample pallets, `SH-001`, snapshots and demo roles on a fresh database. When
+the username already exists it does not reset that user's password; it corrects
+the role if needed. If a password is absent for a newly created account, the
+command generates a random password that it does not print.
 
-- 25 locations, with A1 as the transfer point
-- A single shuttle
-- Reproducible sample pallets
-- Seven occupancy snapshots including today
-- Demo users for admin, auditor and technician roles
+The seed command preserves existing records and is intended to be repeatable.
+On an already populated database it does not guarantee there is exactly one
+shuttle or exactly the six sample pallets; it does not delete extra data.
 
-Existing pallets and passwords are not deleted or reset by the command.
-
-## Run
+## Start the API
 
 ```powershell
 python manage.py runserver 127.0.0.1:8000 --noreload
 ```
 
-Public readiness endpoint: `GET /health/`
+Unauthenticated readiness endpoint: `GET /health/`, returns
+`{"status":"ok"}`.
 
 ## Authentication
 
-JWT access tokens are sent as `Authorization: Bearer <access_token>`.
+Use the access token as:
 
-- `POST /api/auth/login/`
-- `POST /api/auth/refresh/`
-- `POST /api/auth/logout/`
-- `GET /api/auth/me/`
+```text
+Authorization: Bearer <access-token>
+```
 
-## User management
+| Method | Path | Body / result |
+|---|---|---|
+| POST | `/api/auth/login/` | `{"username":"...","password":"..."}`; returns `access`, `refresh`, and `{id, username, role}` user |
+| POST | `/api/auth/refresh/` | `{"refresh":"..."}`; returns `access` and `refresh` |
+| POST | `/api/auth/logout/` | Authenticated; body `{"refresh":"..."}`; blacklists the token where valid |
+| GET | `/api/auth/me/` | Returns user profile fields, excluding password |
 
-Admin only:
+Access tokens last 60 minutes and refresh tokens 7 days. The custom refresh
+view currently returns the submitted refresh token unchanged; it does not
+perform the rotation configured in settings.
 
-- `GET /api/users/`
-- `POST /api/users/`
-- `GET /api/users/<id>/`
-- `PATCH /api/users/<id>/`
-- `DELETE /api/users/<id>/`
-- `POST /api/users/<id>/set-password/`
+## User management (Admin only)
+
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/api/users/` | List safe user records |
+| POST | `/api/users/` | Create using `username`, `email`, `password`, `role` |
+| GET | `/api/users/<id>/` | Retrieve a safe user record |
+| PATCH | `/api/users/<id>/` | Change `role` and/or boolean `is_active` |
+| DELETE | `/api/users/<id>/` | Soft-deactivate; self-deactivation is rejected |
+| POST | `/api/users/<id>/set-password/` | Set a validated password using `{"password":"..."}` |
+
+Password hashes are not included in API responses.
 
 ## Warehouse endpoints
 
-All warehouse endpoints require authentication.
+All warehouse read routes require authentication. The dashboard API currently
+allows every authenticated role, although the frontend exposes the dashboard
+navigation to Admin and Auditor only.
 
-### Read endpoints
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/api/warehouse/map/` | Locations with status and active pallet information |
+| GET | `/api/warehouse/shuttle/` | First shuttle by database ID; 404 if none exists |
+| GET | `/api/warehouse/dashboard/` | Current occupied/free counts and capacity 24 |
+| GET | `/api/warehouse/dashboard/history/` | Up to seven snapshots in ascending date order |
+| POST | `/api/warehouse/pallets/load/` | Admin/Technician only |
+| POST | `/api/warehouse/pallets/unload/` | Admin/Technician only |
 
-- `GET /api/warehouse/map/`
-- `GET /api/warehouse/shuttle/`
-- `GET /api/warehouse/dashboard/`
-- `GET /api/warehouse/dashboard/history/`
+Example map fields:
 
-Map response fields include `locations`, `capacity`, `occupied` and `free`.
-Each location includes `code`, `row`, `column`, `location_type`, `occupied`,
-`status` and `pallet`.
+```json
+{
+  "locations": [
+    {
+      "code": "A1",
+      "row": 1,
+      "column": "A",
+      "location_type": "transfer",
+      "occupied": false,
+      "status": "transfer_point",
+      "pallet": null
+    }
+  ],
+  "capacity": 24,
+  "occupied": 6,
+  "free": 18
+}
+```
 
-Shuttle response fields are `identifier`, `status` and
-`battery_percentage`.
+Occupied pallets expose `id`, `pallet_number`, `barcode`, `product_name`,
+`quantity`, and `loaded_at`.
 
-Dashboard response fields are `capacity`, `occupied` and `free`.
-
-History response fields are `history`; each row has `date`, `occupied` and
-`free`.
-
-### Load
-
-Admin or technician only:
-
-`POST /api/warehouse/pallets/load/`
+Load body:
 
 ```json
 {
@@ -114,36 +176,34 @@ Admin or technician only:
 }
 ```
 
-Success: HTTP 201. A pallet contains a `pallet` object and the response
-contains `location`.
+Success is HTTP 201. `destination` and `location_code` are accepted as
+alternate destination keys. The API rejects invalid fields/quantities,
+duplicate pallet numbers/barcodes, missing destinations, A1 and occupied
+storage locations.
 
-`destination_location`, `destination`, and `location_code` are accepted.
-
-### Unload
-
-Admin or technician only:
-
-`POST /api/warehouse/pallets/unload/`
+Unload body:
 
 ```json
 {"pallet_number": "PAL-2001"}
 ```
 
-One of `pallet_number`, `barcode`, `pallet_id`, `id`, or
-`pallet_identifier` may identify the pallet.
+One of `pallet_identifier`, `pallet_number`, `barcode`, `pallet_id`, or `id`
+may be supplied. Success is HTTP 200. Unloading clears the location and sets
+`unloaded_at`; the record remains in the database.
 
-Success: HTTP 200. The pallet record remains in the database with no location
-and a populated `unloaded_at` value.
+Warehouse operation errors use `{"error":"...","code":"..."}` with HTTP 400,
+404 or 409 as appropriate. Other DRF permission/authentication errors use DRF
+responses.
 
-API errors use a JSON body shaped as `{"error": "...", "code": "..."}`.
+## Roles
 
-## Permissions
-
-| API | Admin | Auditor | Technician |
+| Feature | Admin | Auditor | Technician |
 |---|---|---|---|
-| Warehouse reads | Allowed | Allowed | Allowed |
-| Load/unload | Allowed | Denied | Allowed |
-| User management | Allowed | Denied | Denied |
+| Warehouse map, shuttle, dashboard API | Read | Read | Read |
+| Load/unload | Yes | No | Yes |
+| User management | Yes | No | No |
+
+The public health route is not protected by authentication.
 
 ## Tests
 
@@ -152,3 +212,20 @@ python manage.py test
 python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
+
+Latest recorded local run: 78 tests passed. Re-run the commands to verify the
+current checkout.
+
+## Troubleshooting
+
+- **CORS/network error from UI:** confirm API `CORS_ALLOWED_ORIGINS` contains
+  the exact UI origin, including `localhost` versus `127.0.0.1`.
+- **401 from protected APIs:** login again and send the current access token
+  in an Authorization Bearer header.
+- **Empty map:** run migrations and `python manage.py seed_demo`.
+- **Demo credentials do not work after re-seeding:** existing account
+  passwords are intentionally not reset. Use a fresh evaluator database or
+  reset a disposable local account through Django/admin tooling.
+- **PostgreSQL connection issue:** confirm `SQLITE_PATH` is unset and
+  `DATABASE_URL` is valid; PostgreSQL operation has not been verified by this
+  project run.
