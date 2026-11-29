@@ -1,5 +1,7 @@
 from django.core.management import call_command
+from django.db import IntegrityError
 from django.test import TestCase
+from unittest.mock import patch
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -350,3 +352,26 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
         )
         self.assertEqual(already.status_code, status.HTTP_409_CONFLICT)
         self.assertEqual(already.json()["code"], "pallet_already_unloaded")
+
+    @patch("warehouse.views.update_today_snapshot")
+    def test_failed_snapshot_update_rolls_back_loaded_pallet(self, snapshot_update):
+        snapshot_update.side_effect = IntegrityError("simulated snapshot failure")
+        authenticate(self.client, self.technician)
+
+        response = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-ROLLBACK",
+                "barcode": "BC-ROLLBACK",
+                "product_name": "Rollback Test",
+                "quantity": 3,
+                "destination_location": "E2",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertFalse(Pallet.objects.filter(pallet_number="PAL-ROLLBACK").exists())
+        self.assertFalse(
+            Pallet.objects.filter(location__code="E2", unloaded_at__isnull=True).exists()
+        )

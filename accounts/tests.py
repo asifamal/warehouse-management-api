@@ -66,6 +66,18 @@ class AuthLoginTests(TestCase):
         self.inactive = make_user("inactive_user", "StrongPass1!", "technician", is_active=False)
         self.url = "/api/auth/login/"
 
+    def test_all_supported_roles_can_log_in(self):
+        auditor = make_user("auditor_login", "StrongPass1!", "auditor")
+        technician = make_user("technician_login", "StrongPass1!", "technician")
+        for user in (self.admin, auditor, technician):
+            response = self.client.post(
+                self.url,
+                {"username": user.username, "password": "StrongPass1!"},
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertEqual(response.json()["user"]["role"], user.role)
+
     # --- Test 1: Successful admin login ---
     def test_successful_admin_login(self):
         """

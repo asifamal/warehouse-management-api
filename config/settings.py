@@ -291,7 +291,7 @@ SIMPLE_JWT = {
 # CORS_ALLOWED_ORIGINS is a comma-separated list of trusted frontend origins.
 _cors_origins_raw = os.getenv(
     "CORS_ALLOWED_ORIGINS",
-    "http://localhost:5173,http://localhost:3000"
+    "http://127.0.0.1:5173,http://localhost:5173,http://localhost:3000"
 )
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
