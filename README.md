@@ -75,10 +75,14 @@ python manage.py seed_demo
 ```
 
 The assessment evaluator supplies these values. The command creates the grid,
-sample pallets, `SH-001`, snapshots and demo roles on a fresh database. When
-the username already exists it does not reset that user's password; it corrects
-the role if needed. If a password is absent for a newly created account, the
-command generates a random password that it does not print.
+sample pallets, `SH-001`, snapshots and demo roles on a fresh database. A
+password must be configured to create a missing demo user; the command refuses
+to create an account with an unknown random password. Passwords are validated
+and hashed before storage. For an existing demo account, an unset password
+variable leaves its current password unchanged. If a configured password
+differs, the seed command updates that demo account to match the explicit
+configuration and reports the change without printing the password. Re-running
+with the same value does not rewrite the password hash.
 
 The seed command preserves existing records and is intended to be repeatable.
 On an already populated database it does not guarantee there is exactly one
@@ -213,8 +217,8 @@ python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-Latest recorded local run: 78 tests passed. Re-run the commands to verify the
-current checkout.
+Latest verified local backend run: `python manage.py test` — 83 tests passed.
+Re-run the commands to verify the current checkout.
 
 ## Troubleshooting
 
@@ -223,9 +227,11 @@ current checkout.
 - **401 from protected APIs:** login again and send the current access token
   in an Authorization Bearer header.
 - **Empty map:** run migrations and `python manage.py seed_demo`.
-- **Demo credentials do not work after re-seeding:** existing account
-  passwords are intentionally not reset. Use a fresh evaluator database or
-  reset a disposable local account through Django/admin tooling.
+- **Demo credentials do not work:** check that the matching
+  `EVAL_<ROLE>_USERNAME` and `EVAL_<ROLE>_PASSWORD` are set in the shell or
+  loaded `.env`. Re-run `seed_demo` to update that demo account to an explicitly
+  configured password; without that password variable, an existing account's
+  password is preserved.
 - **PostgreSQL connection issue:** confirm `SQLITE_PATH` is unset and
   `DATABASE_URL` is valid; PostgreSQL operation has not been verified by this
   project run.

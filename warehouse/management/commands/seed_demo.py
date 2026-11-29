@@ -1,8 +1,9 @@
 import os
-import secrets
 from datetime import timedelta
 
-from django.core.management.base import BaseCommand
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from accounts.models import User
@@ -12,7 +13,50 @@ from warehouse.models import Location, OccupancySnapshot, Pallet, Shuttle
 class Command(BaseCommand):
     help = "Create reproducible demo users, warehouse locations, pallets and history."
 
+    def configured_demo_users(self):
+        demo_users = [
+            ("EVAL_ADMIN_USERNAME", "EVAL_ADMIN_PASSWORD", "demo_admin", User.ADMIN),
+            ("EVAL_AUDITOR_USERNAME", "EVAL_AUDITOR_PASSWORD", "demo_auditor", User.AUDITOR),
+            (
+                "EVAL_TECHNICIAN_USERNAME",
+                "EVAL_TECHNICIAN_PASSWORD",
+                "demo_technician",
+                User.TECHNICIAN,
+            ),
+        ]
+        configured_users = []
+        for username_env, password_env, fallback_username, role in demo_users:
+            username = os.getenv(username_env, "").strip() or fallback_username
+            password = os.getenv(password_env, "")
+            user = User.objects.filter(username=username).first()
+
+            if user is None and not password:
+                raise CommandError(
+                    f"{password_env} is required to create the '{username}' demo account. "
+                    "Set a disposable password in the environment or .env file."
+                )
+
+            candidate = user or User(
+                username=username,
+                email=f"{username}@example.com",
+                role=role,
+            )
+            if password:
+                try:
+                    validate_password(password, user=candidate)
+                except ValidationError as exc:
+                    raise CommandError(
+                        f"{password_env} does not meet the password policy: "
+                        f"{' '.join(exc.messages)}"
+                    ) from exc
+
+            configured_users.append(
+                (username, password_env, password, role, user)
+            )
+        return configured_users
+
     def handle(self, *args, **options):
+        configured_users = self.configured_demo_users()
         self.stdout.write("Seeding warehouse demo data...")
 
         for row in range(1, 6):
@@ -103,24 +147,8 @@ class Command(BaseCommand):
                 },
             )
 
-        demo_users = [
-            ("EVAL_ADMIN_USERNAME", "EVAL_ADMIN_PASSWORD", "demo_admin", User.ADMIN),
-            ("EVAL_AUDITOR_USERNAME", "EVAL_AUDITOR_PASSWORD", "demo_auditor", User.AUDITOR),
-            (
-                "EVAL_TECHNICIAN_USERNAME",
-                "EVAL_TECHNICIAN_PASSWORD",
-                "demo_technician",
-                User.TECHNICIAN,
-            ),
-        ]
-
-        for username_env, password_env, fallback_username, role in demo_users:
-            username = os.getenv(username_env, "").strip() or fallback_username
-            password = os.getenv(password_env, "")
-            user = User.objects.filter(username=username).first()
+        for username, password_env, password, role, user in configured_users:
             if user is None:
-                if not password:
-                    password = secrets.token_urlsafe(24)
                 user = User(
                     username=username,
                     email=f"{username}@example.com",
@@ -129,11 +157,24 @@ class Command(BaseCommand):
                 user.set_password(password)
                 user.full_clean()
                 user.save()
-            else:
-                if user.role != role:
-                    user.role = role
-                    user.full_clean()
-                    user.save(update_fields=["role"])
+                continue
+
+            update_fields = []
+            if user.role != role:
+                user.role = role
+                update_fields.append("role")
+            if password and not user.check_password(password):
+                user.set_password(password)
+                update_fields.append("password")
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"Updated the password for existing demo account "
+                        f"'{username}' to match {password_env}."
+                    )
+                )
+            if update_fields:
+                user.full_clean()
+                user.save(update_fields=update_fields)
 
         self.stdout.write(
             self.style.SUCCESS(

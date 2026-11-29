@@ -23,6 +23,7 @@ Endpoints:
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -96,9 +97,16 @@ class LoginView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        username = request.data.get("username", "").strip()
+        username = request.data.get("username", "")
         password = request.data.get("password", "")
 
+        if not isinstance(username, str) or not isinstance(password, str):
+            return error_response(
+                "Both 'username' and 'password' must be strings.",
+                code="invalid_fields",
+            )
+
+        username = username.strip()
         # --- Basic field presence check ---
         if not username or not password:
             return error_response(
@@ -274,10 +282,23 @@ class UserListCreateView(APIView):
 
     # --- Create ---
     def post(self, request):
-        username = request.data.get("username", "").strip()
-        email = request.data.get("email", "").strip()
+        username = request.data.get("username", "")
+        email = request.data.get("email", "")
         password = request.data.get("password", "")
-        role = request.data.get("role", "").strip()
+        role = request.data.get("role", "")
+
+        if not all(
+            isinstance(value, str)
+            for value in (username, email, password, role)
+        ):
+            return error_response(
+                "Username, email, password, and role must be strings.",
+                code="invalid_fields",
+            )
+
+        username = username.strip()
+        email = email.strip()
+        role = role.strip()
 
         # --- Required field validation ---
         missing = [f for f, v in [("username", username), ("email", email),
@@ -295,6 +316,14 @@ class UserListCreateView(APIView):
                 code="invalid_role",
             )
 
+        try:
+            validate_email(email)
+        except DjangoValidationError:
+            return error_response(
+                "A valid email address is required.",
+                code="invalid_email",
+            )
+
         # --- Duplicate username check ---
         if User.objects.filter(username=username).exists():
             return error_response(
@@ -308,8 +337,9 @@ class UserListCreateView(APIView):
         #   - too common (password in a blocklist)
         #   - all numeric
         #   - too similar to username/email
+        user = User(username=username, email=email, role=role)
         try:
-            validate_password(password)
+            validate_password(password, user=user)
         except DjangoValidationError as exc:
             return error_response(
                 " ".join(exc.messages),
@@ -319,8 +349,14 @@ class UserListCreateView(APIView):
         # --- Create the user ---
         # set_password() hashes the plain-text password using PBKDF2+SHA256.
         # We NEVER store the plain-text password.
-        user = User(username=username, email=email, role=role)
         user.set_password(password)
+        try:
+            user.full_clean()
+        except DjangoValidationError as exc:
+            return error_response(
+                " ".join(exc.messages),
+                code="invalid_user",
+            )
         user.save()
 
         return Response(user_data(user, full=True), status=status.HTTP_201_CREATED)
@@ -444,6 +480,12 @@ class SetPasswordView(APIView):
             )
 
         new_password = request.data.get("password", "")
+
+        if not isinstance(new_password, str):
+            return error_response(
+                "'password' must be a string.",
+                code="invalid_fields",
+            )
 
         if not new_password:
             return error_response(

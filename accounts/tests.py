@@ -292,6 +292,45 @@ class UserCreateTests(TestCase):
         # User exists in DB
         self.assertTrue(User.objects.filter(username="new_tech").exists())
 
+    def test_created_user_can_log_in_with_submitted_password(self):
+        response = self.client.post(
+            self.url,
+            {
+                "username": "login_after_create",
+                "email": "login_after_create@example.com",
+                "password": "NewUserPassword98!",
+                "role": "technician",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        user = User.objects.get(username="login_after_create")
+        self.assertTrue(user.check_password("NewUserPassword98!"))
+        self.assertNotEqual(user.password, "NewUserPassword98!")
+
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "login_after_create", "password": "NewUserPassword98!"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, status.HTTP_200_OK)
+        self.assertEqual(login.json()["user"]["role"], "technician")
+
+    def test_create_user_rejects_non_string_credentials(self):
+        response = self.client.post(
+            self.url,
+            {
+                "username": "invalid_payload",
+                "email": "invalid@example.com",
+                "password": 12345678,
+                "role": "technician",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json()["code"], "invalid_fields")
+
     def test_create_user_missing_fields_rejected(self):
         """Missing required fields returns HTTP 400."""
         response = self.client.post(
@@ -544,6 +583,17 @@ class SetPasswordViewTests(TestCase):
         # The new password actually works for login
         self.target.refresh_from_db()
         self.assertTrue(self.target.check_password("BrandNewPass99!"))
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": self.target.username, "password": "BrandNewPass99!"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, status.HTTP_200_OK)
+
+    def test_set_password_rejects_non_string_password(self):
+        response = self.client.post(self.url, {"password": 12345678}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json()["code"], "invalid_fields")
 
     def test_weak_password_rejected(self):
         """Django's password validators reject weak passwords like '12345'."""
