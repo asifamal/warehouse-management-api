@@ -1,0 +1,352 @@
+from django.core.management import call_command
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from accounts.models import User
+from warehouse.models import Location, OccupancySnapshot, Pallet, Shuttle
+
+
+def make_user(username, role):
+    user = User(username=username, email=f"{username}@example.com", role=role)
+    user.set_password("StrongPass123!")
+    user.save()
+    return user
+
+
+def authenticate(client, user):
+    access = str(RefreshToken.for_user(user).access_token)
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+
+
+class WarehouseApiTestBase(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = make_user("admin_api", User.ADMIN)
+        self.auditor = make_user("auditor_api", User.AUDITOR)
+        self.technician = make_user("technician_api", User.TECHNICIAN)
+
+        for row in range(1, 6):
+            for column in "ABCDE":
+                code = f"{column}{row}"
+                Location.objects.create(
+                    code=code,
+                    row_number=row,
+                    column_letter=column,
+                    location_type=(
+                        Location.TRANSFER
+                        if code == "A1"
+                        else Location.STORAGE
+                    ),
+                )
+        Shuttle.objects.create(
+            identifier="SH-TEST",
+            status=Shuttle.IDLE,
+            battery_percentage=75,
+        )
+
+    def make_pallet(self, code="B2", number="PAL-TEST", barcode="BC-TEST"):
+        location = Location.objects.get(code=code)
+        pallet = Pallet(
+            pallet_number=number,
+            barcode=barcode,
+            product_name="Test Product",
+            quantity=10,
+            location=location,
+            loaded_at=timezone.now(),
+        )
+        pallet.full_clean()
+        pallet.save()
+        return pallet
+
+
+class WarehouseReadApiTests(WarehouseApiTestBase):
+    def test_all_roles_can_read_map(self):
+        self.make_pallet()
+        for user in (self.admin, self.auditor, self.technician):
+            authenticate(self.client, user)
+            response = self.client.get("/api/warehouse/map/")
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            data = response.json()
+            self.assertEqual(len(data["locations"]), 25)
+            self.assertEqual(data["occupied"], 1)
+            self.assertEqual(data["free"], 23)
+            a1 = next(item for item in data["locations"] if item["code"] == "A1")
+            self.assertEqual(a1["location_type"], Location.TRANSFER)
+            occupied = next(item for item in data["locations"] if item["code"] == "B2")
+            self.assertEqual(occupied["pallet"]["pallet_number"], "PAL-TEST")
+
+    def test_unauthenticated_read_requests_are_rejected(self):
+        for url in (
+            "/api/warehouse/map/",
+            "/api/warehouse/shuttle/",
+            "/api/warehouse/dashboard/",
+            "/api/warehouse/dashboard/history/",
+        ):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_shuttle_endpoint(self):
+        authenticate(self.client, self.auditor)
+        response = self.client.get("/api/warehouse/shuttle/")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["identifier"], "SH-TEST")
+
+    def test_missing_shuttle_returns_404(self):
+        Shuttle.objects.all().delete()
+        authenticate(self.client, self.admin)
+        response = self.client.get("/api/warehouse/shuttle/")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.json()["code"], "shuttle_not_found")
+
+    def test_dashboard_totals_and_history(self):
+        self.make_pallet("B2")
+        today = timezone.localdate()
+        OccupancySnapshot.objects.create(
+            snapshot_date=today,
+            occupied_count=1,
+            free_count=23,
+        )
+        for offset in range(1, 7):
+            date = today.replace() if False else today
+            OccupancySnapshot.objects.create(
+                snapshot_date=today.fromordinal(today.toordinal() - offset),
+                occupied_count=offset,
+                free_count=24 - offset,
+            )
+
+        authenticate(self.client, self.auditor)
+        dashboard = self.client.get("/api/warehouse/dashboard/")
+        self.assertEqual(dashboard.status_code, status.HTTP_200_OK)
+        self.assertEqual(dashboard.json()["occupied"], 1)
+        self.assertEqual(dashboard.json()["free"], 23)
+
+        history = self.client.get("/api/warehouse/dashboard/history/")
+        self.assertEqual(history.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(history.json()["history"]), 7)
+
+
+class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
+    def test_admin_and_technician_can_load(self):
+        for user, number in (
+            (self.admin, "PAL-ADMIN"),
+            (self.technician, "PAL-TECH"),
+        ):
+            authenticate(self.client, user)
+            code = "B2" if number == "PAL-ADMIN" else "C3"
+            response = self.client.post(
+                "/api/warehouse/pallets/load/",
+                {
+                    "pallet_number": number,
+                    "barcode": "BC-" + number,
+                    "product_name": "Medical Supplies",
+                    "quantity": 5,
+                    "destination_location": code,
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+        self.assertEqual(Pallet.objects.filter(unloaded_at__isnull=True).count(), 2)
+        snapshot = OccupancySnapshot.objects.get(snapshot_date=timezone.localdate())
+        self.assertEqual(snapshot.occupied_count, 2)
+
+    def test_auditor_cannot_load(self):
+        authenticate(self.client, self.auditor)
+        response = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-DENIED",
+                "barcode": "BC-DENIED",
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "B2",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_unauthenticated_cannot_load_or_unload(self):
+        load = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {},
+            format="json",
+        )
+        unload = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {},
+            format="json",
+        )
+        self.assertEqual(load.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(unload.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_missing_fields_rejected(self):
+        authenticate(self.client, self.technician)
+        response = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {"pallet_number": "PAL-1"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json()["code"], "missing_fields")
+
+    def test_invalid_quantity_rejected(self):
+        authenticate(self.client, self.technician)
+        for quantity in (0, -1, "not-a-number", True):
+            response = self.client.post(
+                "/api/warehouse/pallets/load/",
+                {
+                    "pallet_number": f"PAL-Q-{quantity}",
+                    "barcode": f"BC-Q-{quantity}",
+                    "product_name": "Test",
+                    "quantity": quantity,
+                    "destination_location": "B2",
+                },
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.json()["code"], "invalid_quantity")
+
+    def test_duplicate_pallet_number_and_barcode_rejected(self):
+        pallet = self.make_pallet()
+        authenticate(self.client, self.technician)
+
+        duplicate_number = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": pallet.pallet_number,
+                "barcode": "BC-NEW",
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "C3",
+            },
+            format="json",
+        )
+        self.assertEqual(duplicate_number.json()["code"], "duplicate_pallet_number")
+
+        duplicate_barcode = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-NEW",
+                "barcode": pallet.barcode,
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "C3",
+            },
+            format="json",
+        )
+        self.assertEqual(duplicate_barcode.json()["code"], "duplicate_barcode")
+
+    def test_a1_and_unknown_locations_rejected(self):
+        authenticate(self.client, self.admin)
+        a1 = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-A1",
+                "barcode": "BC-A1",
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "A1",
+            },
+            format="json",
+        )
+        unknown = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-Z9",
+                "barcode": "BC-Z9",
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "Z9",
+            },
+            format="json",
+        )
+        self.assertEqual(a1.json()["code"], "invalid_destination")
+        self.assertEqual(unknown.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(unknown.json()["code"], "location_not_found")
+
+    def test_occupied_location_rejected(self):
+        self.make_pallet()
+        authenticate(self.client, self.technician)
+        response = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-OCCUPIED",
+                "barcode": "BC-OCCUPIED",
+                "product_name": "Test",
+                "quantity": 1,
+                "destination_location": "B2",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.json()["code"], "location_occupied")
+
+    def test_successful_unload_by_number_preserves_pallet_and_frees_location(self):
+        pallet = self.make_pallet()
+        authenticate(self.client, self.admin)
+        response = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"pallet_number": pallet.pallet_number},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        pallet.refresh_from_db()
+        self.assertIsNone(pallet.location)
+        self.assertIsNotNone(pallet.unloaded_at)
+        self.assertFalse(
+            Pallet.objects.filter(
+                location__code="B2",
+                unloaded_at__isnull=True,
+            ).exists()
+        )
+        self.assertTrue(Pallet.objects.filter(pk=pallet.pk).exists())
+        snapshot = OccupancySnapshot.objects.get(snapshot_date=timezone.localdate())
+        self.assertEqual(snapshot.occupied_count, 0)
+        self.assertEqual(snapshot.free_count, 24)
+
+    def test_unload_by_barcode_allowed_for_technician(self):
+        pallet = self.make_pallet()
+        authenticate(self.client, self.technician)
+        response = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"barcode": pallet.barcode},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_auditor_cannot_unload(self):
+        pallet = self.make_pallet()
+        authenticate(self.client, self.auditor)
+        response = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"pallet_number": pallet.pallet_number},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_nonexistent_and_already_unloaded_pallet_rejected(self):
+        authenticate(self.client, self.technician)
+        missing = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"pallet_number": "PAL-MISSING"},
+            format="json",
+        )
+        self.assertEqual(missing.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(missing.json()["code"], "pallet_not_found")
+
+        pallet = self.make_pallet()
+        pallet.location = None
+        pallet.unloaded_at = timezone.now()
+        pallet.full_clean()
+        pallet.save()
+        already = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"pallet_number": pallet.pallet_number},
+            format="json",
+        )
+        self.assertEqual(already.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(already.json()["code"], "pallet_already_unloaded")

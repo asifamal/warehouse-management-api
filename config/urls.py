@@ -45,6 +45,6 @@ urlpatterns = [
     # User management endpoints (Milestone 2)
     path("api/users/", include(user_patterns)),
 
-    # Warehouse API endpoints (added in Milestone 4)
-    # path("api/", include("warehouse.urls")),
+    # Warehouse API endpoints
+    path("api/warehouse/", include("warehouse.urls")),
 ]
