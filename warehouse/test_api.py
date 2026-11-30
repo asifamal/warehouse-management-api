@@ -401,6 +401,11 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
 
     def test_successful_unload_by_number_preserves_pallet_and_frees_location(self):
         pallet = self.make_pallet()
+        OccupancySnapshot.objects.create(
+            snapshot_date=timezone.localdate(),
+            occupied_count=1,
+            free_count=23,
+        )
         authenticate(self.client, self.admin)
         response = self.client.post(
             "/api/warehouse/pallets/unload/",
@@ -410,7 +415,7 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
         pallet.refresh_from_db()
-        self.assertIsNone(pallet.location)
+        self.assertIsNone(pallet.location_id)
         self.assertIsNotNone(pallet.unloaded_at)
         self.assertFalse(
             Pallet.objects.filter(
@@ -422,6 +427,69 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
         snapshot = OccupancySnapshot.objects.get(snapshot_date=timezone.localdate())
         self.assertEqual(snapshot.occupied_count, 0)
         self.assertEqual(snapshot.free_count, 24)
+
+        map_response = self.client.get("/api/warehouse/map/")
+        self.assertEqual(map_response.status_code, status.HTTP_200_OK)
+        map_data = map_response.json()
+        self.assertEqual(map_data["occupied"], 0)
+        self.assertEqual(map_data["free"], 24)
+        freed_location = next(
+            location for location in map_data["locations"] if location["code"] == "B2"
+        )
+        self.assertFalse(freed_location["occupied"])
+        self.assertIsNone(freed_location["pallet"])
+
+    @patch("warehouse.views.update_today_snapshot")
+    def test_unload_snapshot_failure_rolls_back_pallet_state(self, snapshot_update):
+        pallet = self.make_pallet()
+        OccupancySnapshot.objects.create(
+            snapshot_date=timezone.localdate(),
+            occupied_count=1,
+            free_count=23,
+        )
+        snapshot_update.side_effect = IntegrityError("simulated snapshot failure")
+        authenticate(self.client, self.admin)
+
+        response = self.client.post(
+            "/api/warehouse/pallets/unload/",
+            {"pallet_number": pallet.pallet_number},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        pallet.refresh_from_db()
+        self.assertEqual(pallet.location.code, "B2")
+        self.assertIsNone(pallet.unloaded_at)
+        snapshot = OccupancySnapshot.objects.get(snapshot_date=timezone.localdate())
+        self.assertEqual(snapshot.occupied_count, 1)
+        self.assertEqual(snapshot.free_count, 23)
+
+    @patch("warehouse.views.update_today_snapshot")
+    def test_unexpected_unload_error_is_logged_and_response_is_sanitized(
+        self,
+        snapshot_update,
+    ):
+        pallet = self.make_pallet()
+        snapshot_update.side_effect = RuntimeError("sensitive internal detail")
+        authenticate(self.client, self.admin)
+
+        with self.assertLogs("warehouse.views", level="ERROR") as captured:
+            response = self.client.post(
+                "/api/warehouse/pallets/unload/",
+                {"pallet_number": pallet.pallet_number},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertEqual(response.json()["code"], "internal_error")
+        self.assertNotIn("sensitive internal detail", response.content.decode())
+        self.assertTrue(any("Traceback" in message for message in captured.output))
+        pallet.refresh_from_db()
+        self.assertEqual(pallet.location.code, "B2")
+        self.assertIsNone(pallet.unloaded_at)
+        self.assertFalse(
+            OccupancySnapshot.objects.filter(snapshot_date=timezone.localdate()).exists()
+        )
 
     def test_unload_by_barcode_allowed_for_technician(self):
         pallet = self.make_pallet()

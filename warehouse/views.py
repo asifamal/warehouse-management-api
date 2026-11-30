@@ -1,3 +1,4 @@
+import logging
 import re
 
 from django.core.exceptions import ValidationError
@@ -11,6 +12,9 @@ from rest_framework.views import APIView
 
 from accounts.permissions import IsAuditorOrAdmin, IsTechnicianOrAdmin
 from warehouse.models import Location, OccupancySnapshot, Pallet, Shuttle
+
+
+logger = logging.getLogger(__name__)
 
 
 def error_response(message, code, http_status=status.HTTP_400_BAD_REQUEST):
@@ -367,7 +371,6 @@ class UnloadPalletView(APIView):
             with transaction.atomic():
                 pallet = (
                     Pallet.objects.select_for_update()
-                    .select_related("location")
                     .get(pk=pallet.pk)
                 )
                 if pallet.unloaded_at is not None or pallet.location_id is None:
@@ -402,6 +405,13 @@ class UnloadPalletView(APIView):
                 "Pallet unloading conflicted with database state.",
                 "integrity_error",
                 status.HTTP_409_CONFLICT,
+            )
+        except Exception:
+            logger.exception("Unexpected error while unloading a pallet.")
+            return error_response(
+                "An unexpected error occurred while unloading the pallet.",
+                "internal_error",
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
         return Response(

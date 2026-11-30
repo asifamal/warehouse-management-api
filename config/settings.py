@@ -265,6 +265,35 @@ REST_FRAMEWORK = {
 
 
 # ---------------------------------------------------------------------------
+# Application logging
+# ---------------------------------------------------------------------------
+# Warehouse operational failures must reach deployment stderr logs even when
+# DEBUG is disabled. Views log unexpected exceptions without returning details.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "warehouse": {
+            "format": "%(asctime)s %(levelname)s %(name)s %(message)s",
+        },
+    },
+    "handlers": {
+        "warehouse_console": {
+            "class": "logging.StreamHandler",
+            "formatter": "warehouse",
+        },
+    },
+    "loggers": {
+        "warehouse": {
+            "handlers": ["warehouse_console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
 # SimpleJWT — JSON Web Token configuration
 # ---------------------------------------------------------------------------
 SIMPLE_JWT = {
