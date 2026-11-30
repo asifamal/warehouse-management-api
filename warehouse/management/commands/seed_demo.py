@@ -1,6 +1,7 @@
 import os
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
@@ -53,6 +54,21 @@ class Command(BaseCommand):
             configured_users.append(
                 (username, password_env, password, role, user)
             )
+
+        supplied_passwords = [
+            password for _, _, password, _, _ in configured_users if password
+        ]
+        if len(supplied_passwords) != len(set(supplied_passwords)):
+            raise CommandError(
+                "Each configured demo account must use a distinct password."
+            )
+
+        if settings.IS_PRODUCTION and len(supplied_passwords) != len(demo_users):
+            raise CommandError(
+                "All three EVAL_*_PASSWORD variables must be set when seeding "
+                "demo accounts in production."
+            )
+
         return configured_users
 
     def handle(self, *args, **options):

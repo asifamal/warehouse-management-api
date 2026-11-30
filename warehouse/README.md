@@ -59,8 +59,10 @@ The command is idempotent. It creates:
 - Seven occupancy-history snapshots, including today
 - Demo users with the roles supplied by the environment variables
 
-Existing accounts keep their passwords. Existing warehouse records are not
-deleted.
+Existing account passwords are preserved when their password environment
+variable is unset. An explicitly configured password updates that account;
+passwords must be distinct. Production seeding requires all three demo
+passwords to be provided. Existing warehouse records are not deleted.
 
 ## Run the API
 
@@ -68,7 +70,9 @@ deleted.
 python manage.py runserver 127.0.0.1:8000 --noreload
 ```
 
-The public health check is `GET /health/`.
+The public readiness check is `GET /health/`. It returns HTTP 200 only when the
+database is reachable and migrations are applied; otherwise it returns a
+generic HTTP 503 response.
 
 ## Authentication Endpoints
 
@@ -191,10 +195,17 @@ and `unloaded_at` set.
 |---|---|---|---|
 | Warehouse map | Read | Read | Read |
 | Shuttle | Read | Read | Read |
-| Dashboard/history | Read | Read | Read |
+| Dashboard/history | Read | Read | Denied |
 | Load pallet | Allowed | Denied | Allowed |
 | Unload pallet | Allowed | Denied | Allowed |
 | User management | Allowed | Denied | Denied |
+
+Dashboard/history access is enforced by the API, not only hidden in the UI.
+Admins cannot demote or deactivate their own account through the user
+management API. Refresh requests reject inactive accounts, rotate refresh
+tokens and blacklist the previous token. Load requests reject non-string or
+blank identifiers and non-integer quantities instead of stringifying or
+truncating them.
 
 ## Tests
 

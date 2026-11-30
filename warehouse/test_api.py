@@ -129,6 +129,24 @@ class WarehouseReadApiTests(WarehouseApiTestBase):
         self.assertEqual(history.status_code, status.HTTP_200_OK)
         self.assertEqual(len(history.json()["history"]), 7)
 
+    def test_dashboard_and_history_are_available_to_admin_and_auditor_only(self):
+        endpoints = (
+            "/api/warehouse/dashboard/",
+            "/api/warehouse/dashboard/history/",
+        )
+        for user in (self.admin, self.auditor):
+            authenticate(self.client, user)
+            for endpoint in endpoints:
+                with self.subTest(role=user.role, endpoint=endpoint):
+                    response = self.client.get(endpoint)
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        authenticate(self.client, self.technician)
+        for endpoint in endpoints:
+            with self.subTest(role=self.technician.role, endpoint=endpoint):
+                response = self.client.get(endpoint)
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
 
 class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
     def test_admin_and_technician_can_load(self):
@@ -196,7 +214,18 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
 
     def test_invalid_quantity_rejected(self):
         authenticate(self.client, self.technician)
-        for quantity in (0, -1, "not-a-number", True):
+        for quantity in (
+            0,
+            -1,
+            1.5,
+            1.0,
+            "not-a-number",
+            "1.5",
+            "-1",
+            "",
+            True,
+            [],
+        ):
             response = self.client.post(
                 "/api/warehouse/pallets/load/",
                 {
@@ -210,6 +239,90 @@ class WarehouseLoadUnloadApiTests(WarehouseApiTestBase):
             )
             self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
             self.assertEqual(response.json()["code"], "invalid_quantity")
+
+    def test_load_rejects_missing_null_blank_and_non_string_identifiers(self):
+        authenticate(self.client, self.technician)
+        valid_payload = {
+            "pallet_number": "PAL-VALIDATION",
+            "barcode": "BC-VALIDATION",
+            "product_name": "Validation Test",
+            "quantity": 1,
+            "destination_location": "B2",
+        }
+
+        for field in ("pallet_number", "barcode", "product_name", "destination_location"):
+            missing_payload = valid_payload.copy()
+            missing_payload.pop(field)
+            response = self.client.post(
+                "/api/warehouse/pallets/load/",
+                missing_payload,
+                format="json",
+            )
+            with self.subTest(field=field, value="missing"):
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(response.json()["code"], "missing_fields")
+
+            for value in (None, 42, [], True):
+                payload = valid_payload.copy()
+                payload[field] = value
+                response = self.client.post(
+                    "/api/warehouse/pallets/load/",
+                    payload,
+                    format="json",
+                )
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertEqual(response.json()["code"], "invalid_fields")
+
+            for value in ("", " \t "):
+                payload = valid_payload.copy()
+                payload[field] = value
+                response = self.client.post(
+                    "/api/warehouse/pallets/load/",
+                    payload,
+                    format="json",
+                )
+                with self.subTest(field=field, value=repr(value)):
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertEqual(response.json()["code"], "missing_fields")
+
+    def test_load_accepts_digit_string_quantity_without_truncating(self):
+        authenticate(self.client, self.technician)
+        response = self.client.post(
+            "/api/warehouse/pallets/load/",
+            {
+                "pallet_number": "PAL-STRING-QTY",
+                "barcode": "BC-STRING-QTY",
+                "product_name": "String Quantity Test",
+                "quantity": "12",
+                "destination_location": "B2",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.json()["pallet"]["quantity"], 12)
+
+    def test_load_rejects_missing_or_null_quantity(self):
+        authenticate(self.client, self.technician)
+        payload = {
+            "pallet_number": "PAL-MISSING-QTY",
+            "barcode": "BC-MISSING-QTY",
+            "product_name": "Missing Quantity Test",
+            "quantity": 1,
+            "destination_location": "B2",
+        }
+
+        missing_payload = payload.copy()
+        missing_payload.pop("quantity")
+        for request_data in (missing_payload, {**payload, "quantity": None}):
+            response = self.client.post(
+                "/api/warehouse/pallets/load/",
+                request_data,
+                format="json",
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.json()["code"], "missing_fields")
 
     def test_duplicate_pallet_number_and_barcode_rejected(self):
         pallet = self.make_pallet()

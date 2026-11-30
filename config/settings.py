@@ -15,6 +15,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
 
 # ---------------------------------------------------------------------------
@@ -38,15 +39,19 @@ load_dotenv(BASE_DIR / ".env")
 # Generate one with:
 #   python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
 #
-# For local evaluation and development, an insecure fallback is used when
-# SECRET_KEY is not set, so the application starts without any configuration.
-# This fallback is ONLY allowed when DEBUG=True. The app refuses to start in
-# production mode (DEBUG=False) if the fallback is still active.
-
-_EVALUATION_FALLBACK_KEY = (
-    "django-insecure-evaluation-only-do-not-use-in-production-wH3xK9mP2qLvR7"
-)
-SECRET_KEY = os.getenv("SECRET_KEY", _EVALUATION_FALLBACK_KEY)
+# Development can start without a configured key; it gets a process-local
+# random key, so tokens are invalidated when the process restarts.
+DJANGO_ENV = os.getenv("DJANGO_ENV", "development").strip().lower()
+IS_PRODUCTION = DJANGO_ENV in {"prod", "production", "staging"}
+_configured_secret_key = os.getenv("SECRET_KEY", "").strip()
+if IS_PRODUCTION and (
+    not _configured_secret_key or len(_configured_secret_key) < 50
+):
+    raise ValueError(
+        "Production requires a non-empty SECRET_KEY of at least 50 characters. "
+        "See .env.example for instructions."
+    )
+SECRET_KEY = _configured_secret_key or get_random_secret_key()
 
 
 # ---------------------------------------------------------------------------
@@ -54,16 +59,18 @@ SECRET_KEY = os.getenv("SECRET_KEY", _EVALUATION_FALLBACK_KEY)
 # ---------------------------------------------------------------------------
 # DEBUG=True enables detailed error pages and relaxed security checks.
 # NEVER run with DEBUG=True in production.
-# Default is True so local runs work without a .env file.
-DEBUG = os.getenv("DEBUG", "True") == "True"
+# Default is True for development and False for production.
+_debug_default = "False" if IS_PRODUCTION else "True"
+DEBUG = os.getenv("DEBUG", _debug_default).strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
-# In production mode without a real SECRET_KEY, refuse to start immediately
-# rather than silently running with an insecure key.
-if not DEBUG and SECRET_KEY == _EVALUATION_FALLBACK_KEY:
+if IS_PRODUCTION and DEBUG:
     raise ValueError(
-        "SECRET_KEY environment variable must be set to a real value "
-        "when running in production mode (DEBUG=False). "
-        "See .env.example for instructions."
+        "DEBUG must be disabled when DJANGO_ENV is production."
     )
 
 
@@ -168,6 +175,7 @@ if _SQLITE_PATH:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": _SQLITE_PATH,
+            "OPTIONS": {"timeout": 3},
         }
     }
 elif _DATABASE_URL:
@@ -176,12 +184,13 @@ elif _DATABASE_URL:
     # into the dict format Django expects.
     import dj_database_url
 
-    DATABASES = {
-        "default": dj_database_url.config(
-            default=_DATABASE_URL,
-            conn_max_age=600,  # Reuse database connections for up to 10 minutes
-        )
-    }
+    _database_config = dj_database_url.config(
+        default=_DATABASE_URL,
+        conn_max_age=600,  # Reuse database connections for up to 10 minutes
+    )
+    if _database_config["ENGINE"] == "django.db.backends.postgresql":
+        _database_config.setdefault("OPTIONS", {}).setdefault("connect_timeout", 3)
+    DATABASES = {"default": _database_config}
 else:
     # --- Branch 3: Local development default ---
     # No environment variables configured — use SQLite in the project root.
@@ -190,6 +199,7 @@ else:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",
+            "OPTIONS": {"timeout": 3},
         }
     }
 
@@ -299,5 +309,6 @@ CORS_ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
-# Allow the browser to send Authorization headers and cookies cross-origin.
-CORS_ALLOW_CREDENTIALS = True
+# The UI sends JWTs through Authorization headers and does not require
+# cross-origin cookies.
+CORS_ALLOW_CREDENTIALS = False

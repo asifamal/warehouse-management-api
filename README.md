@@ -42,8 +42,9 @@ from `.env`. Never commit real passwords or keys.
 
 | Variable | Purpose |
 |---|---|
-| `SECRET_KEY` | Django/JWT signing secret; set a unique value outside local development |
-| `DEBUG` | Debug mode; default is `True` |
+| `DJANGO_ENV` | Set to `production` for hosted deployment; otherwise defaults to development |
+| `SECRET_KEY` | Django/JWT signing secret; production requires a unique random value of at least 50 characters |
+| `DEBUG` | Debug mode; defaults to `True` in development and `False` in production; production refuses `True` |
 | `DJANGO_ALLOWED_HOSTS` | Comma-separated host names |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins permitted to call the API |
 | `SQLITE_PATH` | SQLite file path; takes priority over `DATABASE_URL` |
@@ -87,6 +88,9 @@ with the same value does not rewrite the password hash.
 The seed command preserves existing records and is intended to be repeatable.
 On an already populated database it does not guarantee there is exactly one
 shuttle or exactly the six sample pallets; it does not delete extra data.
+Configured demo passwords must be distinct. Production seeding requires all
+three demo passwords to be explicitly configured; the command never supplies
+password defaults.
 
 ## Start the API
 
@@ -95,7 +99,8 @@ python manage.py runserver 127.0.0.1:8000 --noreload
 ```
 
 Unauthenticated readiness endpoint: `GET /health/`, returns
-`{"status":"ok"}`.
+`{"status":"ok"}` only when the database is reachable and migrations are
+applied; otherwise it returns a generic HTTP 503 `{"status":"not_ready"}`.
 
 ## Authentication
 
@@ -112,9 +117,10 @@ Authorization: Bearer <access-token>
 | POST | `/api/auth/logout/` | Authenticated; body `{"refresh":"..."}`; blacklists the token where valid |
 | GET | `/api/auth/me/` | Returns user profile fields, excluding password |
 
-Access tokens last 60 minutes and refresh tokens 7 days. The custom refresh
-view currently returns the submitted refresh token unchanged; it does not
-perform the rotation configured in settings.
+Access tokens last 60 minutes and refresh tokens 7 days. The refresh view uses
+SimpleJWT's serializer: it rejects inactive users and expired/replayed tokens,
+rotates the refresh token, and blacklists the previous token according to the
+configured settings.
 
 ## User management (Admin only)
 
@@ -123,17 +129,29 @@ perform the rotation configured in settings.
 | GET | `/api/users/` | List safe user records |
 | POST | `/api/users/` | Create using `username`, `email`, `password`, `role` |
 | GET | `/api/users/<id>/` | Retrieve a safe user record |
-| PATCH | `/api/users/<id>/` | Change `role` and/or boolean `is_active` |
+| PATCH | `/api/users/<id>/` | Change `role` and/or boolean `is_active`; an Admin cannot demote or deactivate themself |
 | DELETE | `/api/users/<id>/` | Soft-deactivate; self-deactivation is rejected |
 | POST | `/api/users/<id>/set-password/` | Set a validated password using `{"password":"..."}` |
 
 Password hashes are not included in API responses.
 
+## Security note
+
+The current `.env.example` contains no active demo password assignments.
+Earlier commits contained demo-password defaults and a source-visible signing
+key fallback; Git history was not rewritten. Treat those values as exposed.
+Rotate any account or signing key that may have been used by a hosted deployment
+of those revisions, and invalidate tokens signed with an exposed key. Whether
+the values were used by any hosted account or deployment has not been verified.
+The current settings contain no source-visible signing-key fallback;
+development generates a process-local random key, and production requires an
+explicit key with `DJANGO_ENV=production`.
+
 ## Warehouse endpoints
 
-All warehouse read routes require authentication. The dashboard API currently
-allows every authenticated role, although the frontend exposes the dashboard
-navigation to Admin and Auditor only.
+All warehouse read routes require authentication. The map and shuttle are
+available to all roles; dashboard and history are restricted to Admin and
+Auditor by the backend.
 
 | Method | Path | Behavior |
 |---|---|---|
@@ -181,7 +199,10 @@ Load body:
 ```
 
 Success is HTTP 201. `destination` and `location_code` are accepted as
-alternate destination keys. The API rejects invalid fields/quantities,
+alternate destination keys. Pallet number, barcode, product name and
+destination must be non-empty strings. Quantity must be a positive integer or
+a trimmed, digit-only integer string; booleans, fractional values and
+malformed strings are rejected rather than truncated. The API also rejects
 duplicate pallet numbers/barcodes, missing destinations, A1 and occupied
 storage locations.
 
@@ -203,7 +224,8 @@ responses.
 
 | Feature | Admin | Auditor | Technician |
 |---|---|---|---|
-| Warehouse map, shuttle, dashboard API | Read | Read | Read |
+| Warehouse map and shuttle | Read | Read | Read |
+| Dashboard/history API | Read | Read | Denied |
 | Load/unload | Yes | No | Yes |
 | User management | Yes | No | No |
 
@@ -217,8 +239,11 @@ python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-Latest verified local backend run: `python manage.py test` — 83 tests passed.
-Re-run the commands to verify the current checkout.
+Latest verified local backend run after the security fixes: `python manage.py test`
+passed all 100 tests. `python manage.py check` and
+`python manage.py makemigrations --check --dry-run` also passed. Tests used
+isolated in-memory SQLite. A PostgreSQL service was not available, so
+PostgreSQL operation remains unverified.
 
 ## Troubleshooting
 
@@ -232,6 +257,9 @@ Re-run the commands to verify the current checkout.
   loaded `.env`. Re-run `seed_demo` to update that demo account to an explicitly
   configured password; without that password variable, an existing account's
   password is preserved.
+- **Production settings fail to start:** set `DJANGO_ENV=production`, leave
+  `DEBUG` unset or set it to `False`, and provide a unique random `SECRET_KEY`
+  of at least 50 characters.
 - **PostgreSQL connection issue:** confirm `SQLITE_PATH` is unset and
   `DATABASE_URL` is valid; PostgreSQL operation has not been verified by this
   project run.

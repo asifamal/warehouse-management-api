@@ -25,10 +25,13 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from rest_framework import status
+from rest_framework.exceptions import APIException
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts.models import User
@@ -164,9 +167,8 @@ class RefreshView(APIView):
     Accepts a refresh token and returns a new access token (and a new refresh
     token when ROTATE_REFRESH_TOKENS=True in settings).
 
-    SimpleJWT's TokenRefreshView already does this perfectly — we delegate to
-    its logic via RefreshToken directly so we keep everything in one file and
-    return a consistent response shape.
+    Delegate token validation and rotation to SimpleJWT so inactive users,
+    expired tokens, and replayed refresh tokens are handled consistently.
     """
 
     authentication_classes = []
@@ -182,27 +184,25 @@ class RefreshView(APIView):
             )
 
         try:
-            # Parsing the token validates its signature and expiry.
-            # If BLACKLIST_AFTER_ROTATION is True (our default) and the token
-            # has already been used, this will raise TokenError.
             refresh = RefreshToken(refresh_token)
-            access = str(refresh.access_token)
+            user_id = refresh.get(api_settings.USER_ID_CLAIM)
+            if not User.objects.filter(pk=user_id, is_active=True).exists():
+                return error_response(
+                    "Invalid or expired refresh token.",
+                    code="invalid_token",
+                    http_status=status.HTTP_401_UNAUTHORIZED,
+                )
 
-            # Rotating: generate a new refresh token and blacklist the old one.
-            # This is controlled by ROTATE_REFRESH_TOKENS in settings.py.
-            new_refresh = str(refresh)
-
-        except TokenError as e:
+            serializer = TokenRefreshSerializer(data={"refresh": refresh_token})
+            serializer.is_valid(raise_exception=True)
+        except (APIException, TokenError):
             return error_response(
-                str(e),
+                "Invalid or expired refresh token.",
                 code="invalid_token",
                 http_status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        return Response(
-            {"access": access, "refresh": new_refresh},
-            status=status.HTTP_200_OK,
-        )
+        return Response(serializer.validated_data, status=status.HTTP_200_OK)
 
 
 class LogoutView(APIView):
@@ -412,6 +412,12 @@ class UserDetailView(APIView):
                     f"Invalid role '{new_role}'. Must be one of: {', '.join(sorted(VALID_ROLES))}.",
                     code="invalid_role",
                 )
+            if user.pk == request.user.pk and new_role != User.ADMIN:
+                return error_response(
+                    "You cannot demote your own account.",
+                    code="self_demotion",
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
             user.role = new_role
             changed = True
 
@@ -421,6 +427,12 @@ class UserDetailView(APIView):
                 return error_response(
                     "'is_active' must be a boolean (true or false).",
                     code="invalid_field",
+                )
+            if user.pk == request.user.pk and not new_is_active:
+                return error_response(
+                    "You cannot deactivate your own account.",
+                    code="self_deactivation",
+                    http_status=status.HTTP_403_FORBIDDEN,
                 )
             user.is_active = new_is_active
             changed = True

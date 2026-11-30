@@ -2,6 +2,7 @@ import os
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase
 
 from accounts.models import User
@@ -93,3 +94,28 @@ class SeedDemoTests(TestCase):
         admin.refresh_from_db()
         self.assertEqual(admin.password, existing_hash)
         self.assertTrue(admin.check_password("AdminSeedPass123!"))
+
+    def test_seed_rejects_reused_configured_passwords_before_writing(self):
+        os.environ["EVAL_AUDITOR_PASSWORD"] = "AdminSeedPass123!"
+
+        with self.assertRaisesMessage(CommandError, "distinct password"):
+            call_command("seed_demo")
+
+        self.assertEqual(User.objects.count(), 0)
+        self.assertEqual(Location.objects.count(), 0)
+
+    def test_production_seed_requires_all_demo_passwords(self):
+        call_command("seed_demo")
+        admin = User.objects.get(username="demo_admin_test")
+        existing_hash = admin.password
+        os.environ["EVAL_ADMIN_PASSWORD"] = ""
+
+        with patch("warehouse.management.commands.seed_demo.settings.IS_PRODUCTION", True):
+            with self.assertRaisesMessage(
+                CommandError,
+                "All three EVAL_*_PASSWORD variables",
+            ):
+                call_command("seed_demo")
+
+        admin.refresh_from_db()
+        self.assertEqual(admin.password, existing_hash)

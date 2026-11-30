@@ -1,3 +1,5 @@
+import re
+
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch
@@ -123,7 +125,7 @@ class ShuttleStatusView(APIView):
 
 
 class DashboardView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuditorOrAdmin]
 
     def get(self, request):
         occupied, free = storage_counts()
@@ -137,7 +139,7 @@ class DashboardView(APIView):
 
 
 class DashboardHistoryView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuditorOrAdmin]
 
     def get(self, request):
         snapshots = list(
@@ -162,39 +164,75 @@ class LoadPalletView(APIView):
     permission_classes = [IsTechnicianOrAdmin]
 
     def post(self, request):
-        pallet_number = str(request.data.get("pallet_number", "")).strip()
-        barcode = str(request.data.get("barcode", "")).strip()
-        product_name = str(request.data.get("product_name", "")).strip()
-        destination_code = str(
-            request.data.get("destination_location")
-            or request.data.get("destination")
-            or request.data.get("location_code")
-            or ""
-        ).strip().upper()
-
+        string_fields = ("pallet_number", "barcode", "product_name")
+        destination_fields = ("destination_location", "destination", "location_code")
+        destination_field = next(
+            (field for field in destination_fields if field in request.data),
+            None,
+        )
         quantity_value = request.data.get("quantity")
-        required = {
-            "pallet_number": pallet_number,
-            "barcode": barcode,
-            "product_name": product_name,
-            "quantity": quantity_value,
-            "destination_location": destination_code,
-        }
-        missing = [name for name, value in required.items() if value in ("", None)]
+
+        missing = [
+            field for field in string_fields
+            if field not in request.data
+        ]
+        if destination_field is None:
+            missing.append("destination_location")
+        if "quantity" not in request.data or quantity_value is None:
+            missing.append("quantity")
         if missing:
             return error_response(
                 "Missing required fields: " + ", ".join(missing),
                 "missing_fields",
             )
 
+        raw_fields = {
+            field: request.data[field]
+            for field in string_fields
+        }
+        raw_fields["destination_location"] = request.data[destination_field]
+        if any(not isinstance(value, str) for value in raw_fields.values()):
+            return error_response(
+                "Pallet identifiers, product name, and destination must be strings.",
+                "invalid_fields",
+            )
+
+        normalized_fields = {
+            field: value.strip()
+            for field, value in raw_fields.items()
+        }
+        blank_fields = [field for field, value in normalized_fields.items() if not value]
+        if blank_fields:
+            return error_response(
+                "Missing required fields: " + ", ".join(blank_fields),
+                "missing_fields",
+            )
+
+        pallet_number = normalized_fields["pallet_number"]
+        barcode = normalized_fields["barcode"]
+        product_name = normalized_fields["product_name"]
+        destination_code = normalized_fields["destination_location"].upper()
+
         if isinstance(quantity_value, bool):
-            return error_response("Quantity must be a positive integer.", "invalid_quantity")
-        try:
-            quantity = int(quantity_value)
-        except (TypeError, ValueError):
-            return error_response("Quantity must be a positive integer.", "invalid_quantity")
-        if quantity < 1:
-            return error_response("Quantity must be a positive integer.", "invalid_quantity")
+            quantity = None
+        elif isinstance(quantity_value, int):
+            quantity = quantity_value
+        elif isinstance(quantity_value, str) and re.fullmatch(
+            r"[0-9]+",
+            quantity_value.strip(),
+        ):
+            try:
+                quantity = int(quantity_value.strip())
+            except ValueError:
+                quantity = None
+        else:
+            quantity = None
+
+        if quantity is None or quantity < 1:
+            return error_response(
+                "Quantity must be a positive integer.",
+                "invalid_quantity",
+            )
 
         if Pallet.objects.filter(pallet_number=pallet_number).exists():
             return error_response(

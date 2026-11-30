@@ -26,7 +26,14 @@ Run with:
   python manage.py test accounts --verbosity=2
 """
 
-from django.test import TestCase
+import os
+import subprocess
+import sys
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.db import OperationalError
+from django.test import SimpleTestCase, TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -205,6 +212,33 @@ class AuthRefreshTests(TestCase):
         # The new access token is different from any we've seen
         self.assertIsInstance(data["access"], str)
         self.assertTrue(len(data["access"]) > 10)
+
+    def test_refresh_rotates_and_blacklists_the_previous_token(self):
+        response = self.client.post(self.url, {"refresh": self.refresh}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        new_refresh = response.json()["refresh"]
+        self.assertNotEqual(new_refresh, self.refresh)
+
+        replay = self.client.post(self.url, {"refresh": self.refresh}, format="json")
+        self.assertEqual(replay.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_user_cannot_refresh_tokens(self):
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        response = self.client.post(self.url, {"refresh": self.refresh}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertNotIn("access", response.json())
+
+    def test_expired_refresh_token_is_rejected(self):
+        expired = RefreshToken.for_user(self.user)
+        expired.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.client.post(self.url, {"refresh": str(expired)}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_refresh_with_invalid_token_rejected(self):
         """An invalid/tampered refresh token returns HTTP 401."""
@@ -404,6 +438,30 @@ class UserUpdateTests(TestCase):
         """PATCH on a non-existent user returns HTTP 404."""
         response = self.client.patch("/api/users/99999/", {"role": "auditor"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_admin_cannot_demote_own_account(self):
+        response = self.client.patch(
+            f"/api/users/{self.admin.pk}/",
+            {"role": "technician"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.json().get("code"), "self_demotion")
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.role, User.ADMIN)
+
+    def test_admin_cannot_deactivate_own_account_through_patch(self):
+        response = self.client.patch(
+            f"/api/users/{self.admin.pk}/",
+            {"is_active": False},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.json().get("code"), "self_deactivation")
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
 
 
 class UserDeactivateTests(TestCase):
@@ -610,3 +668,95 @@ class SetPasswordViewTests(TestCase):
         """set-password on a non-existent user returns 404."""
         response = self.client.post("/api/users/99999/set-password/", {"password": "Whatever99!"}, format="json")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class ProductionSettingsTests(SimpleTestCase):
+    def _run_settings(self, values, code):
+        environment = os.environ.copy()
+        for name in ("DJANGO_ENV", "DEBUG", "SECRET_KEY"):
+            environment.pop(name, None)
+        environment.update(
+            {
+                "PYTHON_DOTENV_DISABLED": "1",
+                "DJANGO_SETTINGS_MODULE": "config.settings",
+                "DJANGO_ENV": "development",
+                "DEBUG": "",
+                "SECRET_KEY": "",
+                **values,
+            }
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_development_generates_a_secret_when_none_is_configured(self):
+        result = self._run_settings(
+            {
+                "DJANGO_ENV": "development",
+                "DEBUG": "true",
+                "SECRET_KEY": "",
+            },
+            "from django.conf import settings; print(len(settings.SECRET_KEY))",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "50")
+
+    def test_production_requires_a_secret(self):
+        result = self._run_settings(
+            {"DJANGO_ENV": "production", "SECRET_KEY": ""},
+            "from django.conf import settings; print(settings.DEBUG)",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Production requires a non-empty SECRET_KEY", result.stderr)
+
+    def test_production_defaults_debug_to_false_and_rejects_debug_true(self):
+        valid = self._run_settings(
+            {"DJANGO_ENV": "production", "SECRET_KEY": "x" * 50},
+            "from django.conf import settings; print(settings.DEBUG)",
+        )
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertEqual(valid.stdout.strip(), "False")
+
+        invalid = self._run_settings(
+            {
+                "DJANGO_ENV": "production",
+                "DEBUG": "true",
+                "SECRET_KEY": "x" * 50,
+            },
+            "from django.conf import settings; print(settings.DEBUG)",
+        )
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("DEBUG must be disabled", invalid.stderr)
+
+
+class ReadinessCheckTests(TestCase):
+    def test_health_returns_ready_when_database_and_migrations_are_available(self):
+        response = self.client.get("/health/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_health_returns_generic_not_ready_when_database_is_unavailable(self):
+        with patch(
+            "config.urls.connection.cursor",
+            side_effect=OperationalError("private database detail"),
+        ):
+            response = self.client.get("/health/")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "not_ready"})
+        self.assertNotIn("private database detail", response.content.decode())
+
+    def test_health_returns_not_ready_when_migrations_are_pending(self):
+        with patch("config.urls.MigrationExecutor") as migration_executor:
+            migration_executor.return_value.migration_plan.return_value = [object()]
+            response = self.client.get("/health/")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "not_ready"})
